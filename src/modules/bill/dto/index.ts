@@ -1,105 +1,99 @@
-
-// src/bill/dto/create-bill.dto.ts
-import {
-  IsString,
-  IsOptional,
-  IsNumber,
-  IsDateString,
-  IsArray,
-  ValidateNested,
-  Min,
-  IsEnum,
-  IsInt,
-  IsIn,
-} from 'class-validator';
-import { Type } from 'class-transformer';
-
-export class BillItemDto {
-  @IsString()
-  productDescription: string;
-
-  @IsOptional()
-  @IsString()
-  packagingDescription?: string;
-
-  @IsNumber()
-  @Min(1)
-  quantity: number;
-
-  @IsNumber()
-  @Min(0)
-  unitPrice: number;
-
-  @IsString()
-  inventoryId: string;
-}
+import { Type } from "class-transformer"
+import { IsDateString, IsEnum, IsIn, IsInt, IsNotEmpty, IsNumber, IsOptional, IsString, IsUUID, Max, MaxLength, Min } from "class-validator"
+import { BillStatus, PaymentMethod } from "@prisma/client"
 
 export class CreateBillDto {
   @IsString()
-  buyerPOId: string;
+  @IsNotEmpty()
+  @MaxLength(100)
+  buyerPOId: string
 
   @IsString()
-  vatRegNo: string;
+  @MaxLength(100)
+  vatRegNo: string
 
   @IsString()
-  code: string;
+  @MaxLength(100)
+  code: string
 
   @IsString()
-  vendorNo: string;
+  @MaxLength(100)
+  vendorNo: string
 
   @IsOptional()
   @IsDateString()
-  billDate?: string;
-}
-// src/bill/dto/add-payment.dto.ts
-import { PaymentMethod } from '@prisma/client';
-// src/bill/dto/add-payment.dto.ts
-
-export class AddPaymentDto {
-  @IsNumber()
-  @Min(0.01)
-  amount: number;
-
-  @IsEnum(PaymentMethod)
-  paymentMethod: PaymentMethod;
+  billDate?: string
 
   @IsOptional()
   @IsString()
-  reference?: string;
+  @MaxLength(2000)
+  notes?: string
+
+  @IsOptional()
+  @IsUUID()
+  requestId?: string
 }
 
-// src/bill/dto/bill-search.dto.ts
-import { BillStatus } from '@prisma/client';
+export class AddPaymentDto {
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0.01)
+  @Max(999999999999.99)
+  amount: number
 
+  @IsEnum(PaymentMethod)
+  paymentMethod: PaymentMethod
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  reference?: string
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  notes?: string
+
+  @IsOptional()
+  @IsUUID()
+  requestId?: string
+}
+
+export class CancelBillDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(500)
+  reason: string
+}
 
 export class BillSearchDto {
   @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  page?: number = 1;
+  @Max(1000000)
+  page = 1
 
   @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  limit?: number = 10;
+  @Max(100)
+  limit = 10
 
   @IsOptional()
   @IsString()
-  search?: string;
+  @MaxLength(200)
+  search?: string
 
   @IsOptional()
   @IsEnum(BillStatus)
-  status?: BillStatus;
+  status?: BillStatus
 
   @IsOptional()
-  @IsString()
-  @IsIn(['billNumber', 'billDate', 'totalAmount', 'dueAmount', 'createdAt'])
-  sortBy?: string = 'billDate';
+  @IsIn(["billNumber", "billDate", "totalAmount", "dueAmount"])
+  sortBy: "billNumber" | "billDate" | "totalAmount" | "dueAmount" = "billDate"
 
   @IsOptional()
-  @IsString()
-  @IsIn(['asc', 'desc'])
-  sortOrder?: 'asc' | 'desc' = 'desc';
+  @IsIn(["asc", "desc"])
+  sortOrder: "asc" | "desc" = "desc"
 }

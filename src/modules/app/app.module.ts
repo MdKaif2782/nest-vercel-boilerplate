@@ -38,7 +38,9 @@ import { SeedModule } from '../seed/seed.module';
     ChallanModule,
     PdfModule,
     RetailSaleModule,
-    SeedModule,
+    ...(process.env.NODE_ENV === 'development' && process.env.ENABLE_DEVELOPMENT_SEED === 'true'
+      ? [SeedModule]
+      : []),
     //FirebaseModule,
   ],
   controllers: [AppController],

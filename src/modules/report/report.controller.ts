@@ -1,4 +1,4 @@
-import { Controller, Get, Query, Param, Res, HttpStatus } from '@nestjs/common';
+import { Controller, Get, Query, Param, Res, HttpStatus, UseGuards } from '@nestjs/common';
 import { Response } from 'express';
 import { ReportService } from './report.service';
 import { ReportPdfService } from './report-pdf.service';
@@ -22,7 +22,11 @@ import {
   CorporateSummaryDto,
 } from './dto/report-response.dto';
 
+import { ActiveUserGuard } from '../auth/active-user.guard';
+import { AccessTokenGuard } from '../auth/auth.guard';
+
 @Controller('reports')
+@UseGuards(AccessTokenGuard, ActiveUserGuard)
 export class ReportController {
   constructor(
     private readonly reportService: ReportService,

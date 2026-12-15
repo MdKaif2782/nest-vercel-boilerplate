@@ -1,10 +1,13 @@
 // src/pdf/pdf.service.ts
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import * as fs from 'fs-extra';
 import * as path from 'path';
 import * as tmp from 'tmp-promise';
-import { Bill, Challan, Quotation } from '@prisma/client';
+import { Prisma, Quotation } from '@prisma/client';
 import { DatabaseService } from '../database/database.service';
+import { currencyAmount } from '../database/document-utils';
+import { CorporateDocument, renderCorporateDocument } from './corporate-document.util';
+import { formatCurrency, formatDate } from './letterhead.util';
 
 // Interface for full quotation data with relations
 export interface QuotationWithItems extends Quotation {
@@ -25,80 +28,6 @@ export interface QuotationWithItems extends Quotation {
     };
   }>;
 }
-// Interface for full bill data with relations
-export interface BillWithRelations extends Bill {
-  items: Array<{
-    id: string;
-    productDescription: string;
-    packagingDescription?: string;
-    quantity: number;
-    unitPrice: number;
-    totalPrice: number;
-    inventory: {
-      id: string;
-      productCode: string;
-      productName: string;
-      description?: string;
-    };
-  }>;
-  payments: Array<{
-    id: string;
-    amount: number;
-    paymentDate: Date;
-    paymentMethod: string;
-    reference?: string;
-  }>;
-  buyerPO: {
-    id: string;
-    poNumber: string;
-    poDate: Date;
-    quotation: {
-      companyName: string;
-      companyAddress: string;
-      companyContact?: string;
-      contactPersonName?: string;
-    };
-  };
-  user: {
-    name: string;
-  };
-}
-
-// Interface for full challan data with relations
-export interface ChallanWithItems extends Challan {
-  items: Array<{
-    id: string;
-    quantity: number;
-    inventory: {
-      id: string;
-      productCode: string;
-      productName: string;
-      description?: string;
-    };
-  }>;
-  buyerPurchaseOrder: {
-    id: string;
-    poNumber: string;
-    poDate: Date;
-    bills: Array<{
-      id: string;
-      billNumber: string;
-      billDate: Date;
-      vatRegNo: string;
-      code: string;
-      vendorNo: string;
-    }>;
-    quotation: {
-      companyName: string;
-      companyAddress: string;
-      companyContact?: string;
-      contactPersonName?: string;
-    };
-  };
-}
-
-
-
 @Injectable()
 export class PdfService {
   private readonly logger = new Logger(PdfService.name);
@@ -623,31 +552,12 @@ Thanks in advance.
   }
 
 
-  /**
-   * Generate PDF for a bill using XeLaTeX
-   */
   async generateBillPdf(billId: string): Promise<Buffer> {
-    // Fetch complete bill data with relations
     const bill = await this.prisma.bill.findUnique({
       where: { id: billId },
       include: {
-        items: {
-          include: {
-            inventory: {
-              select: {
-                id: true,
-                productCode: true,
-                productName: true,
-                description: true,
-              },
-            },
-          },
-        },
-        payments: {
-          orderBy: {
-            paymentDate: 'desc',
-          },
-        },
+        items: { include: { inventory: { select: { productCode: true } } } },
+        payments: { orderBy: { paymentDate: 'desc' } },
         buyerPO: {
           include: {
             quotation: {
@@ -656,380 +566,73 @@ Thanks in advance.
                 companyAddress: true,
                 companyContact: true,
                 contactPersonName: true,
+                paymentTerms: true,
               },
             },
           },
         },
-        user: {
-          select: {
-            name: true,
-          },
-        },
+        user: { select: { name: true } },
       },
     });
+    if (!bill) throw new NotFoundException('Bill not found');
 
-    if (!bill) {
-      throw new Error(`Bill with ID ${billId} not found`);
-    }
-
-    // Calculate payment status
-    const totalPaid = bill.payments.reduce((sum, payment) => sum + payment.amount, 0);
-    const billDue = bill.totalAmount - totalPaid;
-    const status = billDue <= 0 ? 'PAID' : 'DUE';
-    console.log(billDue);
-    console.log(status)
-
-    // Create temporary directory
-    const tmpDir = await tmp.dir({ unsafeCleanup: true });
-    
-    try {
-      // Create LaTeX content for bill
-      const latexContent = this.generateLatexBillTemplate(bill, totalPaid, billDue, status);
-      const texFilePath = path.join(tmpDir.path, 'bill.tex');
-      
-      // Write LaTeX file
-      await fs.writeFile(texFilePath, latexContent, 'utf8');
-      
-      // Copy assets if they exist
-      await this.copyAssets(tmpDir.path);
-      
-      // Compile LaTeX to PDF using XeLaTeX
-      const pdfBuffer = await this.compileLatex(texFilePath, tmpDir.path);
-      
-      return pdfBuffer;
-    } catch (error) {
-      this.logger.error('Bill PDF generation failed:', error);
-      throw error;
-    } finally {
-      // Clean up temporary directory
-      await tmpDir.cleanup();
-    }
+    const quote = bill.buyerPO.quotation;
+    const totalPaid = currencyAmount(bill.payments.reduce(
+      (sum, payment) => sum.plus(payment.amount),
+      new Prisma.Decimal(0),
+    )).toNumber();
+    const latestPayment = bill.payments[0];
+    const details: CorporateDocument = {
+      title: 'Sales Bill',
+      number: bill.billNumber,
+      details: [
+        ['Issue date', formatDate(bill.billDate)],
+        ['Status', bill.status.replace(/_/g, ' ')],
+        ['Purchase order', bill.poNumber ?? bill.buyerPO.poNumber],
+        ['Purchase order date', formatDate(bill.poDate ?? bill.buyerPO.poDate)],
+        ['Customer', bill.companyName ?? quote.companyName],
+        ['Address', bill.companyAddress ?? quote.companyAddress],
+        ['Contact', bill.companyName ? bill.contactPersonName : quote.contactPersonName],
+        ['Phone', bill.companyName ? bill.companyContact : quote.companyContact],
+        ['VAT registration', bill.vatRegNo],
+        ['Code', bill.code],
+        ['Vendor number', bill.vendorNo],
+        ['Issued by', bill.user.name],
+      ],
+      columns: [
+        { label: 'Item code', share: 0.15 },
+        { label: 'Description', share: 0.38 },
+        { label: 'Qty (pcs)', share: 0.11, align: 'right' },
+        { label: 'Unit price', share: 0.18, align: 'right' },
+        { label: 'Amount', share: 0.18, align: 'right' },
+      ],
+      rows: bill.items.map((item) => [
+        item.productCode ?? item.inventory.productCode,
+        [item.productDescription, item.packagingDescription].filter(Boolean).join(' – '),
+        String(item.quantity),
+        formatCurrency(item.unitPrice),
+        formatCurrency(item.totalPrice),
+      ]),
+      summary: [
+        ['Total billed', formatCurrency(bill.totalAmount)],
+        ['VAT/tax as quoted', formatCurrency(bill.taxAmount)],
+        ['Paid', formatCurrency(totalPaid)],
+        ['Outstanding', formatCurrency(bill.dueAmount)],
+        ['Latest payment', latestPayment && `${formatCurrency(latestPayment.amount)} on ${formatDate(latestPayment.paymentDate)}`],
+        ['Payment terms', bill.companyName ? bill.paymentTerms : quote.paymentTerms],
+        ['Notes', bill.notes],
+        ['Cancellation reason', bill.cancellationReason],
+      ],
+      signatures: ['Prepared by', 'Approved by'],
+    };
+    return renderCorporateDocument(details);
   }
 
-  /**
-   * Generate LaTeX template with bill data
-   */
-  private generateLatexBillTemplate(
-    bill: BillWithRelations,
-    totalPaid: number,
-    billDue: number,
-    status: 'PAID' | 'DUE'
-  ): string {
-    // Helper function to escape LaTeX special characters
-    const escapeLatex = (text: string): string => {
-      if (!text) return '';
-      return text
-        .replace(/\\/g, '\\textbackslash{}')
-        .replace(/#/g, '\\#')
-        .replace(/\$/g, '\\$')
-        .replace(/%/g, '\\%')
-        .replace(/&/g, '\\&')
-        .replace(/_/g, '\\_')
-        .replace(/{/g, '\\{')
-        .replace(/}/g, '\\}')
-        .replace(/~/g, '\\textasciitilde{}')
-        .replace(/\^/g, '\\textasciicircum{}')
-        .replace(/</g, '\\textless{}')
-        .replace(/>/g, '\\textgreater{}')
-        .replace(/\n/g, '\\\\');
-    };
-
-    // Format currency
-    const formatCurrency = (amount: number): string => {
-      return new Intl.NumberFormat('en-IN', {
-        minimumFractionDigits: 2,
-        maximumFractionDigits: 2,
-      }).format(amount);
-    };
-
-    // Format date
-    const formatDate = (date: Date): string => {
-      return new Date(date).toLocaleDateString('en-GB', {
-        day: '2-digit',
-        month: 'short',
-        year: 'numeric',
-      });
-    };
-
-    // Truncate product code
-    const truncateProductCode = (code: string, maxLength: number = 20): string => {
-      if (!code || code.length <= maxLength) return code;
-      const firstPart = code.substring(0, 8);
-      const lastPart = code.substring(code.length - 3);
-      return `${firstPart}…${lastPart}`;
-    };
-
-    // Generate items table rows
-    let itemsTableRows = '';
-    let rowCounter = 1;
-
-    bill.items.forEach((item) => {
-      const productDescription = escapeLatex(item.productDescription || item.inventory.productName);
-      const itemCode = escapeLatex(truncateProductCode(item.inventory.productCode || 'N/A'));
-      
-      itemsTableRows += `
-${rowCounter} & ${itemCode} & ${productDescription} & ${item.quantity} & Pcs & ${formatCurrency(item.unitPrice)} & ${formatCurrency(item.totalPrice)} \\\\
-\\hline`;
-      rowCounter++;
-    });
-
-    // Generate money in words
-    const moneyInWords = this.numberToWords(bill.totalAmount);
-
-    // Get payment history (latest payment)
-    const latestPayment = bill.payments.length > 0 ? bill.payments[0] : null;
-    const paymentHistory = latestPayment 
-      ? `Last Payment: ${formatCurrency(latestPayment.amount)} on ${formatDate(latestPayment.paymentDate)}`
-      : 'No payments recorded';
-
-    // Calculate previous due (if any - this would need to be fetched from previous bills)
-    // For now, we'll set it to 0 or calculate based on previous bills from same buyer
-    const previousDue = 0; // This should be calculated based on business logic
-
-    // Get company details from quotation
-    const companyName = bill.buyerPO?.quotation?.companyName || 'Customer';
-    const companyAddress = bill.buyerPO?.quotation?.companyAddress || 'Address not specified';
-    const contactPerson = bill.buyerPO?.quotation?.contactPersonName || 'Contact Person';
-    const companyContact = bill.buyerPO?.quotation?.companyContact || 'N/A';
-
-    // LaTeX template for bill
-    return `\\documentclass[8pt]{article}
-\\usepackage[a4paper, margin=1in]{geometry}
-\\usepackage{graphicx}
-\\usepackage{array}
-\\usepackage{longtable}
-\\usepackage{multirow}
-\\usepackage{fancyhdr}
-\\usepackage{lastpage}
-\\usepackage{tabularx}
-\\usepackage{ragged2e}
-\\usepackage{calc}
-\\usepackage{datetime}
-\\usepackage{xcolor}
-\\usepackage{hyperref}
-\\usepackage{fontspec}
-
-% Set Comfortaa font
-\\setmainfont{Comfortaa}[
-    Path = ./,
-    Extension = .ttf,
-    UprightFont = *-Regular,
-    BoldFont = *-Bold,
-    Scale = 0.9
-]
-
-% Color settings
-\\definecolor{companycolor}{RGB}{0, 51, 102}
-\\definecolor{paidcolor}{RGB}{76, 175, 80}    % Green for PAID
-\\definecolor{duecolor}{RGB}{255, 235, 59}    % Yellow for DUE
-
-% Header and footer settings
-\\pagestyle{fancy}
-\\fancyhf{}
-\\renewcommand{\\headrulewidth}{0pt}
-\\fancyfoot[C]{\\footnotesize Page \\thepage\\ of \\pageref{LastPage}}
-
-% Custom commands
-\\newcommand{\\invoicetitle}{Invoice}
-\\newcommand{\\companyname}{Genuine Stationers \\& Gift Corner}
-\\newcommand{\\companyaddress}{1/17/B Sikdar Real Estate, Road-6, Dhanmondi, Dhaka-1229}
-\\newcommand{\\companyphoneone}{+8801711560963}
-\\newcommand{\\companyphonetwo}{+8801971560963}
-\\newcommand{\\companylandline}{+88 02 9114774}
-\\newcommand{\\companyemailone}{gsgcreza@gmail.com}
-\\newcommand{\\companyemailtwo}{gsmreza87@yahoo.com}
-
-% Status command (PAID/DUE)
-\\newcommand{\\invoicestatus}{${status}}
-
-\\begin{document}
-
-% =========================
-% Company Header
-% =========================
-\\noindent
-\\begin{minipage}[t]{\\textwidth}
-\\vspace{0pt}
-
-% -------------------------
-% Left: Logo (fixed height)
-% -------------------------
-\\begin{minipage}[t]{0.35\\textwidth}
-\\vspace{0pt}
-\\includegraphics[width=0.8\\linewidth]{logo.jpg}\\\\
-\\textbf{Growing by Innovation}
-\\end{minipage}
-\\hfill
-% -------------------------
-% Right: Name (top) + Details + QR
-% -------------------------
-\\begin{minipage}[t]{0.6\\textwidth}
-\\vspace{0pt}
-
-% Company Name (same level as logo)
-{\\raggedleft
-\\fontsize{16}{18}\\selectfont
-\\textbf{\\textcolor{companycolor}{\\companyname}}
-\\par}
-
-\\vspace{4pt} % tight spacing under name
-
-% -------- Text + QR row --------
-\\noindent
-\\begin{minipage}[t]{0.78\\linewidth}
-\\vspace{0pt}
-\\raggedleft
-\\fontsize{7}{8}\\selectfont
-\\linespread{1}\\selectfont
-
-\\companyaddress\\\\[2pt]
-Phone: \\companyphoneone, \\companyphonetwo\\\\[2pt]
-\\companylandline\\\\[4pt]
-\\companyemailone\\\\[4pt]
-\\companyemailtwo
-\\end{minipage}
-\\hfill
-\\begin{minipage}[t]{0.18\\linewidth}
-\\vspace{0pt}
-\\raggedleft
-\\includegraphics[width=\\linewidth]{qr.jpg}
-\\end{minipage}
-
-\\end{minipage}
-
-\\end{minipage}
-
-\\vspace{20pt}
-
-% Invoice title on top right
-\\begin{flushright}
-    {\\fontsize{16}{19.2}\\selectfont \\textbf{\\textcolor{companycolor}{\\invoicetitle}}}
-\\end{flushright}
-
-% Status indicator under Invoice title
-\\begin{flushright}
-    ${status === 'PAID' ? '\\colorbox{paidcolor}{\\textbf{PAID}}' : '\\colorbox{duecolor}{\\textbf{DUE}}'}
-\\end{flushright}
-
-\\vspace{5pt}
-
-% Invoice header information (two-column layout)
-\\begin{tabularx}{\\textwidth}{@{}Xr@{}}
-    \\textbf{Invoice No.:} ${escapeLatex(bill.billNumber)} & \\textbf{VAT Reg. No.:} ${escapeLatex(bill.vatRegNo || 'N/A')} \\\\
-    \\textbf{Customer Name:} \\textbf{${escapeLatex(companyName)}} & \\textbf{Code:} ${escapeLatex(bill.code || 'N/A')} \\\\
-    \\textbf{Address:} ${escapeLatex(companyAddress)} & \\textbf{Vendor ID:} ${escapeLatex(bill.vendorNo || 'N/A')} \\\\
-    \\textbf{Contact Name:} ${escapeLatex(contactPerson)} & \\textbf{Purchase Order No.:} ${escapeLatex(bill.buyerPO?.poNumber || 'N/A')} \\\\
-    \\textbf{Phone:} ${escapeLatex(companyContact)} & \\textbf{Purchase Order Date:} ${bill.buyerPO?.poDate ? formatDate(bill.buyerPO.poDate) : 'N/A'} \\\\
-    \\textbf{Date:} ${formatDate(bill.billDate)} & \\textbf{Chalan No.:} [To be filled] \\\\
-    & \\textbf{Print Date:} \\today \\\\
-\\end{tabularx}
-
-\\vspace{15pt}
-
-% Items Table
-\\begin{longtable}{|p{0.3cm}|p{2.5cm}|p{4.5cm}|p{1.2cm}|p{1cm}|p{1.8cm}|p{2.5cm}|}
-    \\hline
-    \\textbf{Sl.} & \\textbf{Item Code} & \\textbf{Item Name \\& Description} & \\textbf{Quantity} & \\textbf{Unit} & \\textbf{Rate (BDT)} & \\textbf{Amount (BDT)} \\\\
-    \\hline
-    \\endfirsthead
-    
-    \\hline
-    \\textbf{Sl.} & \\textbf{Item Code} & \\textbf{Item Name \\& Description} & \\textbf{Quantity} & \\textbf{Unit} & \\textbf{Rate (BDT)} & \\textbf{Amount (BDT)} \\\\
-    \\hline
-    \\endhead
-    
-    \\hline
-    \\multicolumn{7}{c}{\\textit{Continued on next page...}} \\\\
-    \\endfoot
-    
-    \\hline
-    \\endlastfoot
-    
-    ${itemsTableRows}
-    
-    % Total Row
-    \\multicolumn{6}{r}{\\textbf{Total Amount:}} & \\textbf{${formatCurrency(bill.totalAmount)}} \\\\
-    \\hline
-\\end{longtable}
-
-\\vspace{10pt}
-
-% Amount in Words and Payment Summary
-\\begin{tabularx}{\\textwidth}{@{}Xr@{}}
-    \\textbf{In Words:} ${escapeLatex(moneyInWords)} & \\textbf{Total Amount:} ${formatCurrency(bill.totalAmount)} \\\\
-    & \\textbf{Paid Amount:} ${formatCurrency(totalPaid)} \\\\
-    & \\textbf{Bill Due:} ${formatCurrency(billDue)} \\\\
-    & \\textbf{Previous Due:} ${formatCurrency(previousDue)} \\\\
-    & \\textbf{Total Due:} ${formatCurrency(billDue + previousDue)} \\\\
-    & \\textbf{VAT/Tax \\%:} \\underline{\\hspace{3cm}} \\\\
-\\end{tabularx}
-
-\\vspace{5pt}
-
-% Payment History
-\\begin{tabularx}{\\textwidth}{@{}X@{}}
-    \\small \\textbf{Payment History:} ${escapeLatex(paymentHistory)} \\\\
-\\end{tabularx}
-
-\\vspace{10pt}
-\\vfill
-
-% Signature Section
-\\noindent
-\\begin{minipage}[t]{\\textwidth}
-\\begin{minipage}[t]{0.45\\textwidth}
-    \\centering
-    Tawhid\\\\[0.3cm]
-    \\rule{6cm}{0.5pt}\\\\[0.3cm]
-    Prepared by
-\\end{minipage}
-\\hfill
-\\begin{minipage}[t]{0.45\\textwidth}
-    \\centering
-    M.A Latif Reza\\\\[0.3cm]
-    \\rule{6cm}{0.5pt}\\\\[0.3cm]
-    Approved by
-\\end{minipage}
-\\end{minipage}
-
-\\vspace{10pt}
-
-% Note about system generated copy
-\\begin{center}
-    \\textbf{*** This is system generated copy, no signature required ***}
-\\end{center}
-
-\\vspace{20pt}
-
-% Contact information at bottom
-\\begin{center}
-    \\footnotesize
-    For any further query, please communicate with us. 24/7 Call Number \\companyphoneone\\ \\& \\companyphonetwo
-\\end{center}
-
-\\end{document}`;
-  }
-
-    /**
-   * Generate PDF for a challan using XeLaTeX
-   */
   async generateChallanPdf(challanId: string): Promise<Buffer> {
-    // Fetch complete challan data with relations
     const challan = await this.prisma.challan.findUnique({
       where: { id: challanId },
       include: {
-        items: {
-          include: {
-            inventory: {
-              select: {
-                id: true,
-                productCode: true,
-                productName: true,
-                description: true,
-              },
-            },
-          },
-        },
+        items: { include: { inventory: { select: { productCode: true, productName: true, description: true } } } },
         buyerPurchaseOrder: {
           include: {
             quotation: {
@@ -1041,384 +644,58 @@ Phone: \\companyphoneone, \\companyphonetwo\\\\[2pt]
               },
             },
             bills: {
-              select: {
-                id: true,
-                billNumber: true,
-                billDate: true,
-                vatRegNo: true,
-                code: true,
-                vendorNo: true,
-              },
-              orderBy: {
-                billDate: 'desc',
-              },
-              take: 1,
+              where: { status: { not: 'CANCELLED' } },
+              select: { billNumber: true },
+              orderBy: [{ billDate: 'desc' }, { id: 'desc' }],
             },
           },
         },
       },
     });
+    if (!challan) throw new NotFoundException('Challan not found');
 
-    if (!challan) {
-      throw new Error(`Challan with ID ${challanId} not found`);
-    }
-
-    // Create temporary directory
-    const tmpDir = await tmp.dir({ unsafeCleanup: true });
-    
-    try {
-      // Create LaTeX content for challan
-      const latexContent = this.generateLatexChallanTemplate(challan);
-      const texFilePath = path.join(tmpDir.path, 'challan.tex');
-      
-      // Write LaTeX file
-      await fs.writeFile(texFilePath, latexContent, 'utf8');
-      
-      // Copy assets if they exist
-      await this.copyAssets(tmpDir.path);
-      
-      // Compile LaTeX to PDF using XeLaTeX
-      const pdfBuffer = await this.compileLatex(texFilePath, tmpDir.path);
-      
-      return pdfBuffer;
-    } catch (error) {
-      this.logger.error('Challan PDF generation failed:', error);
-      throw error;
-    } finally {
-      // Clean up temporary directory
-      await tmpDir.cleanup();
-    }
+    const order = challan.buyerPurchaseOrder;
+    const quote = order.quotation;
+    const details: CorporateDocument = {
+      title: 'Delivery Challan',
+      number: challan.challanNumber,
+      details: [
+        ['Created date', formatDate(challan.createdAt)],
+        ['Status', challan.status],
+        ['Purchase order', order.poNumber],
+        ['Purchase order date', formatDate(order.poDate)],
+        ['Bill', order.bills.map((bill) => bill.billNumber).join(', ')],
+        ['Customer', challan.companyName ?? quote.companyName],
+        ['Delivery address', challan.deliveryAddress ?? quote.companyAddress],
+        ['Contact', challan.companyName ? challan.contactPersonName : quote.contactPersonName],
+        ['Phone', challan.companyName ? challan.companyContact : quote.companyContact],
+        ['Dispatch date', challan.dispatchDate && formatDate(challan.dispatchDate)],
+        ['Delivery date', challan.deliveryDate && formatDate(challan.deliveryDate)],
+      ],
+      columns: [
+        { label: 'Item code', share: 0.17 },
+        { label: 'Description', share: 0.53 },
+        { label: 'Ordered', share: 0.14, align: 'right' },
+        { label: 'Qty (pcs)', share: 0.16, align: 'right' },
+      ],
+      rows: challan.items.map((item) => [
+        item.productCode ?? item.inventory.productCode,
+        [item.productName ?? item.inventory.productName, item.productName ? item.productDescription : item.inventory.description]
+          .filter(Boolean).join(' – '),
+        item.orderedQuantity?.toString() ?? '–',
+        String(item.quantity),
+      ]),
+      summary: [
+        ['Total quantity', `${challan.items.reduce((total, item) => total + item.quantity, 0)} pcs`],
+        ['Transport', challan.transportDetails],
+        ['Recipient', challan.recipientName],
+        ['Notes', challan.notes],
+      ],
+      signatures: ['Prepared by', 'Received by', 'Approved by'],
+    };
+    return renderCorporateDocument(details);
   }
 
-  /**
-   * Generate LaTeX template with challan data
-   */
-  private generateLatexChallanTemplate(challan: ChallanWithItems): string {
-    // Helper function to escape LaTeX special characters
-    const escapeLatex = (text: string): string => {
-      if (!text) return '';
-      return text
-        .replace(/\\/g, '\\textbackslash{}')
-        .replace(/#/g, '\\#')
-        .replace(/\$/g, '\\$')
-        .replace(/%/g, '\\%')
-        .replace(/&/g, '\\&')
-        .replace(/_/g, '\\_')
-        .replace(/{/g, '\\{')
-        .replace(/}/g, '\\}')
-        .replace(/~/g, '\\textasciitilde{}')
-        .replace(/\^/g, '\\textasciicircum{}')
-        .replace(/</g, '\\textless{}')
-        .replace(/>/g, '\\textgreater{}')
-        .replace(/\n/g, '\\\\');
-    };
-
-    // Format date
-    const formatDate = (date: Date): string => {
-      return new Date(date).toLocaleDateString('en-GB', {
-        day: '2-digit',
-        month: 'short',
-        year: 'numeric',
-      });
-    };
-
-    // Truncate product code
-    const truncateProductCode = (code: string, maxLength: number = 20): string => {
-      if (!code || code.length <= maxLength) return code;
-      const firstPart = code.substring(0, 8);
-      const lastPart = code.substring(code.length - 3);
-      return `${firstPart}…${lastPart}`;
-    };
-
-    // Generate items table rows
-    let itemsTableRows = '';
-    let rowCounter = 1;
-    let totalQuantity = 0;
-
-    challan.items.forEach((item) => {
-      const itemDescription = escapeLatex(
-        item.inventory.description || item.inventory.productName
-      );
-      const itemCode = escapeLatex(truncateProductCode(item.inventory.productCode || 'N/A'));
-      totalQuantity += item.quantity;
-      
-      itemsTableRows += `
-${rowCounter} & ${itemCode} & ${itemDescription} & ${item.quantity} & Pcs \\\\
-\\hline`;
-      rowCounter++;
-    });
-
-    // Get company details from quotation
-    const companyName = challan.buyerPurchaseOrder?.quotation?.companyName || 'Customer';
-    const companyAddress = challan.buyerPurchaseOrder?.quotation?.companyAddress || 'Address not specified';
-    const contactPerson = challan.buyerPurchaseOrder?.quotation?.contactPersonName || 'Contact Person';
-    const companyContact = challan.buyerPurchaseOrder?.quotation?.companyContact || 'N/A';
-
-    // Get related invoice number (from latest bill)
-    const latestBill = challan.buyerPurchaseOrder?.bills?.[0];
-    const invoiceNo = latestBill ? latestBill.billNumber : 'N/A';
-    const invoiceDate = latestBill ? formatDate(latestBill.billDate) : 'N/A';
-    const vatRegNo = latestBill?.vatRegNo || 'N/A';
-    const code = latestBill?.code || 'N/A';
-    const vendorNo = latestBill?.vendorNo || 'N/A';
-
-    // Split address into two lines if needed
-    const addressLines = companyAddress.split(',').map(line => line.trim());
-    const addressLine1 = addressLines[0] || '';
-    const addressLine2 = addressLines.slice(1).join(', ') || '';
-
-    // Get challan status for display
-    const status = challan.status;
-    let statusColor = 'gray';
-    let statusText = status;
-    
-    switch(status) {
-      case 'DISPATCHED':
-        statusColor = 'blue';
-        break;
-      case 'DELIVERED':
-        statusColor = 'green';
-        break;
-      case 'RETURNED':
-        statusColor = 'red';
-        break;
-      case 'REJECTED':
-        statusColor = 'red';
-        break;
-      default:
-        statusColor = 'gray';
-    }
-
-    // LaTeX template for challan
-    return `\\documentclass[8pt]{article}
-\\usepackage[a4paper, margin=1in]{geometry}
-\\usepackage{graphicx}
-\\usepackage{array}
-\\usepackage{longtable}
-\\usepackage{multirow}
-\\usepackage{fancyhdr}
-\\usepackage{lastpage}
-\\usepackage{tabularx}
-\\usepackage{ragged2e}
-\\usepackage{calc}
-\\usepackage{datetime}
-\\usepackage{xcolor}
-\\usepackage{hyperref}
-\\usepackage{fontspec}
-
-% Set Comfortaa font
-\\setmainfont{Comfortaa}[
-    Path = ./,
-    Extension = .ttf,
-    UprightFont = *-Regular,
-    BoldFont = *-Bold,
-    Scale = 0.9
-]
-
-% Color settings
-\\definecolor{companycolor}{RGB}{0, 51, 102}
-\\definecolor{dispatchedcolor}{RGB}{33, 150, 243}    % Blue for DISPATCHED
-\\definecolor{deliveredcolor}{RGB}{76, 175, 80}      % Green for DELIVERED
-\\definecolor{returnedcolor}{RGB}{244, 67, 54}       % Red for RETURNED
-\\definecolor{rejectedcolor}{RGB}{244, 67, 54}       % Red for REJECTED
-\\definecolor{draftcolor}{RGB}{158, 158, 158}        % Gray for DRAFT
-
-% Header and footer settings
-\\pagestyle{fancy}
-\\fancyhf{}
-\\renewcommand{\\headrulewidth}{0pt}
-\\fancyfoot[C]{\\footnotesize Page \\thepage\\ of \\pageref{LastPage}}
-
-% Custom commands
-\\newcommand{\\challantitle}{Challan}
-\\newcommand{\\companyname}{Genuine Stationers \\& Gift Corner}
-\\newcommand{\\companyaddress}{1/17/B Sikdar Real Estate, Road-6, Dhanmondi, Dhaka-1229}
-\\newcommand{\\companyphoneone}{+8801711560963}
-\\newcommand{\\companyphonetwo}{+8801971560963}
-\\newcommand{\\companylandline}{+88 02 9114774}
-\\newcommand{\\companyemailone}{gsgcreza@gmail.com}
-\\newcommand{\\companyemailtwo}{gsmreza87@yahoo.com}
-
-% Status command
-\\newcommand{\\challanstatus}{${status}}
-
-\\begin{document}
-
-% =========================
-% Company Header
-% =========================
-\\noindent
-\\begin{minipage}[t]{\\textwidth}
-\\vspace{0pt}
-
-% -------------------------
-% Left: Logo (fixed height)
-% -------------------------
-\\begin{minipage}[t]{0.35\\textwidth}
-\\vspace{0pt}
-\\includegraphics[width=0.8\\linewidth]{logo.jpg}\\\\
-\\textbf{Growing by Innovation}
-\\end{minipage}
-\\hfill
-% -------------------------
-% Right: Name (top) + Details + QR
-% -------------------------
-\\begin{minipage}[t]{0.6\\textwidth}
-\\vspace{0pt}
-
-% Company Name (same level as logo)
-{\\raggedleft
-\\fontsize{16}{18}\\selectfont
-\\textbf{\\textcolor{companycolor}{\\companyname}}
-\\par}
-
-\\vspace{4pt} % tight spacing under name
-
-% -------- Text + QR row --------
-\\noindent
-\\begin{minipage}[t]{0.78\\linewidth}
-\\vspace{0pt}
-\\raggedleft
-\\fontsize{7}{8}\\selectfont
-\\linespread{1}\\selectfont
-
-\\companyaddress\\\\[2pt]
-Phone: \\companyphoneone, \\companyphonetwo\\\\[2pt]
-\\companylandline\\\\[4pt]
-\\companyemailone\\\\[4pt]
-\\companyemailtwo
-\\end{minipage}
-\\hfill
-\\begin{minipage}[t]{0.18\\linewidth}
-\\vspace{0pt}
-\\raggedleft
-\\includegraphics[width=\\linewidth]{qr.jpg}
-\\end{minipage}
-
-\\end{minipage}
-
-\\end{minipage}
-
-\\vspace{20pt}
-
-% Challan title on top right
-\\begin{flushright}
-    {\\fontsize{16}{19.2}\\selectfont \\textbf{\\textcolor{companycolor}{\\challantitle}}}
-\\end{flushright}
-
-% Status indicator under Challan title
-\\begin{flushright}
-    ${
-      status === 'DISPATCHED' ? '\\colorbox{dispatchedcolor}{\\textbf{DISPATCHED}}' :
-      status === 'DELIVERED' ? '\\colorbox{deliveredcolor}{\\textbf{DELIVERED}}' :
-      status === 'RETURNED' ? '\\colorbox{returnedcolor}{\\textbf{RETURNED}}' :
-      status === 'REJECTED' ? '\\colorbox{rejectedcolor}{\\textbf{REJECTED}}' :
-      '\\colorbox{draftcolor}{\\textbf{DRAFT}}'
-    }
-\\end{flushright}
-
-\\vspace{5pt}
-
-% Challan header information (two-column layout)
-\\begin{tabularx}{\\textwidth}{@{}Xr@{}}
-    \\textbf{Challan No.:} ${escapeLatex(challan.challanNumber)} & \\textbf{VAT Reg. No.:} ${escapeLatex(vatRegNo)} \\\\
-    \\textbf{Customer Name:} \\textbf{${escapeLatex(companyName)}} & \\textbf{Code:} ${escapeLatex(code)} \\\\
-    \\textbf{Address:} ${escapeLatex(addressLine1)} & \\textbf{Vendor ID:} ${escapeLatex(vendorNo)} \\\\
-    \\textbf{Contact Name:} ${escapeLatex(addressLine2)} & \\textbf{Purchase Order No.:} ${escapeLatex(challan.buyerPurchaseOrder?.poNumber || 'N/A')} \\\\
-    \\textbf{Phone:} ${escapeLatex(companyContact)} & \\textbf{Purchase Order Date:} ${challan.buyerPurchaseOrder?.poDate ? formatDate(challan.buyerPurchaseOrder.poDate) : 'N/A'} \\\\
-    \\textbf{Date:} ${formatDate(challan.createdAt)} & \\textbf{Print Date:} \\today \\\\
-\\end{tabularx}
-
-\\vspace{15pt}
-
-% Items Table
-\\begin{longtable}{|p{0.5cm}|p{2.5cm}|p{6cm}|p{2cm}|p{1.5cm}|}
-    \\hline
-    \\textbf{Sl.} & \\textbf{Item Code} & \\textbf{Item Name \\& Description} & \\textbf{Quantity} & \\textbf{Unit} \\\\
-    \\hline
-    \\endfirsthead
-    
-    \\hline
-    \\textbf{Sl.} & \\textbf{Item Code} & \\textbf{Item Name \\& Description} & \\textbf{Quantity} & \\textbf{Unit} \\\\
-    \\hline
-    \\endhead
-    
-    \\hline
-    \\multicolumn{5}{c}{\\textit{Continued on next page...}} \\\\
-    \\endfoot
-    
-    \\hline
-    \\endlastfoot
-    
-    ${itemsTableRows}
-    
-    % Summary Row
-    \\multicolumn{3}{|r|}{\\textbf{Total Quantity:}} & \\textbf{${totalQuantity}} & \\textbf{Pcs} \\\\
-    \\hline
-\\end{longtable}
-
-\\vspace{15pt}
-
-% Summary Information
-\\noindent
-\\begin{minipage}[t]{0.48\\textwidth}
-    \\textbf{Total Items:} ${challan.items.length}
-\\end{minipage}
-\\hfill
-\\begin{minipage}[t]{0.48\\textwidth}
-    \\raggedleft
-    \\textbf{Total Quantity:} ${totalQuantity} Pcs
-\\end{minipage}
-
-\\vspace{20pt}
-\\vfill
-
-% Signature Section with three columns
-\\noindent
-\\begin{minipage}[t]{\\textwidth}
-\\begin{minipage}[t]{0.3\\textwidth}
-    \\centering
-    Tawhid\\\\[0.3cm]
-    \\rule{4cm}{0.5pt}\\\\[0.3cm]
-    Prepared by
-\\end{minipage}
-\\hfill
-\\begin{minipage}[t]{0.3\\textwidth}
-    \\centering
-    \\vspace{1cm}
-    \\rule{4cm}{0.5pt}\\\\[0.3cm]
-    Received by
-\\end{minipage}
-\\hfill
-\\begin{minipage}[t]{0.3\\textwidth}
-    \\centering
-    M.A Latif Reza\\\\[0.3cm]
-    \\rule{4cm}{0.5pt}\\\\[0.3cm]
-    Approved by
-\\end{minipage}
-\\end{minipage}
-
-\\vspace{10pt}
-
-% Note about system generated copy
-\\begin{center}
-    \\textbf{*** This is system generated copy, no signature required ***}
-\\end{center}
-
-\\vspace{20pt}
-
-% Contact information at bottom
-\\begin{center}
-    \\footnotesize
-    For any further query, please communicate with us. 24/7 Call Number \\companyphoneone\\ \\& \\companyphonetwo
-\\end{center}
-
-\\end{document}`;
-  }
-
-  /**
-   * Convert number to words (Bangladeshi Taka format)
-   */
   private numberToWords(num: number): string {
     // Simple implementation - you can enhance this
     const units = [

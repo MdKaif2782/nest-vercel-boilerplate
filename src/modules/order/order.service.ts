@@ -260,13 +260,14 @@ export class OrderService {
     );
 
     // Calculate total delivered quantity from challans
-    const totalDeliveredQuantity = order.challans.reduce((sum, challan) => {
+    const totalDeliveredQuantity = order.challans.filter(({ status }) => status === 'DELIVERED').reduce((sum, challan) => {
       return sum + challan.items.reduce((challanSum, item) => challanSum + item.quantity, 0);
     }, 0);
 
     // Calculate total billed amount
-    const totalBilledAmount = order.bills.reduce((sum, bill) => sum + bill.totalAmount, 0);
-    const totalPaidAmount = order.bills.reduce((sum, bill) => {
+    const activeBills = order.bills.filter(({ status }) => status !== 'CANCELLED');
+    const totalBilledAmount = activeBills.reduce((sum, bill) => sum + bill.totalAmount, 0);
+    const totalPaidAmount = activeBills.reduce((sum, bill) => {
       return sum + bill.payments.reduce((paymentSum, payment) => paymentSum + payment.amount, 0);
     }, 0);
 
@@ -321,7 +322,9 @@ export class OrderService {
     }
 
     // Calculate total sales from bills for this order
-    const totalSales = order.bills.reduce((sum, bill) => sum + bill.totalAmount, 0);
+    const totalSales = order.bills
+      .filter(({ status }) => status !== 'CANCELLED')
+      .reduce((sum, bill) => sum + bill.totalAmount, 0);
     const totalCost = inventoryItems.reduce((sum, item) => sum + (item.purchasePrice * item.quantity), 0);
     const totalProfit = totalSales - totalCost;
 
@@ -506,10 +509,11 @@ export class OrderService {
       const inventory = quotationItem.inventory;
       
       // Calculate delivered quantity from challans
-      const deliveredQuantity = order.challans.reduce((sum, challan) => {
-        const challanItem = challan.items.find(item => item.inventoryId === inventory.id);
-        return sum + (challanItem?.quantity || 0);
-      }, 0);
+      const deliveredQuantity = order.challans
+        .filter(({ status }) => status === 'DELIVERED')
+        .flatMap(({ items }) => items)
+        .filter(({ inventoryId }) => inventoryId === inventory.id)
+        .reduce((sum, { quantity }) => sum + quantity, 0);
 
       // Calculate remaining quantity to deliver
       const remainingQuantity = quotationItem.quantity - deliveredQuantity;
@@ -561,6 +565,7 @@ export class OrderService {
           }
         },
         bills: {
+          where: { status: { not: 'CANCELLED' } },
           select: {
             totalAmount: true,
             status: true
@@ -574,6 +579,7 @@ export class OrderService {
         totalAmount: true
       },
       where: {
+        status: { not: 'CANCELLED' },
         buyerPO: {
           isNot: null
         }
@@ -586,6 +592,7 @@ export class OrderService {
       },
       where: {
         bill: {
+          status: { not: 'CANCELLED' },
           buyerPO: {
             isNot: null
           }

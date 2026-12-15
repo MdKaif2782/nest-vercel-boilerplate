@@ -134,6 +134,7 @@ export class ReportPdfService {
         this.prisma.bill.findMany({
           where: {
             billDate: { gte: startDate, lte: endDate },
+            status: { not: 'CANCELLED' },
           },
           select: {
             id: true,
@@ -560,6 +561,7 @@ export class ReportPdfService {
               where: {
                 bill: {
                   billDate: { gte: startDate, lte: endDate },
+                  status: { not: 'CANCELLED' },
                 },
               },
               select: {
@@ -874,6 +876,7 @@ export class ReportPdfService {
           this.prisma.bill.findMany({
             where: {
               billDate: { gte: startDate, lte: endDate },
+              status: { not: 'CANCELLED' },
             },
             select: {
               id: true,
@@ -1242,7 +1245,7 @@ export class ReportPdfService {
         // Fetch only essential data
         const [bills, retailSales, expenses, inventory, employees] = await Promise.all([
           this.prisma.bill.findMany({
-            where: { billDate: { gte: startDate, lte: endDate } },
+            where: { billDate: { gte: startDate, lte: endDate }, status: { not: 'CANCELLED' } },
             select: { totalAmount: true, dueAmount: true },
           }),
           this.prisma.retailSale.findMany({

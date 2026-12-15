@@ -235,18 +235,36 @@ model Challan {
   deliveryDate DateTime?
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
+  stockApplied Boolean @default(false)
+  requestId String?
+  requestHash String?
+  createdBy String?
+  statusChangedBy String?
+  companyName String?
+  companyContact String?
+  contactPersonName String?
+  deliveryAddress String?
+  transportDetails String?
+  recipientName String?
+  notes String?
   
   // Relations
   buyerPurchaseOrderId String
   buyerPurchaseOrder   BuyerPurchaseOrder @relation(fields: [buyerPurchaseOrderId], references: [id])
   items       ChallanItem[]
   
+  @@unique([buyerPurchaseOrderId, requestId])
+  @@index([buyerPurchaseOrderId, status])
   @@map("challans")
 }
 
 model ChallanItem {
   id        String  @id @default(cuid())
   quantity  Int
+  productCode String?
+  productName String?
+  productDescription String?
+  orderedQuantity Int?
   
   // Relations
   challanId   String
@@ -263,6 +281,7 @@ enum ChallanStatus {
   DELIVERED
   RETURNED
   REJECTED
+  CANCELLED
 }
 
 // Module 6: Bill (Corporate Selling)
@@ -277,6 +296,20 @@ model Bill {
   taxAmount   Float
   dueAmount   Float
   status      BillStatus @default(PENDING)
+  issuanceKey String? @unique
+  requestId String?
+  requestHash String?
+  notes String?
+  companyName String?
+  companyAddress String?
+  companyContact String?
+  contactPersonName String?
+  poNumber String?
+  poDate DateTime?
+  cancelledAt DateTime?
+  cancelledBy String?
+  cancellationReason String?
+  paymentTerms String?
   
   // Relations
   buyerPOId   String
@@ -286,6 +319,8 @@ model Bill {
   items       BillItem[]
   payments    Payment[]
   
+  @@unique([buyerPOId, requestId])
+  @@index([buyerPOId, status])
   @@map("bills")
 }
 
@@ -293,6 +328,7 @@ model BillItem {
   id            String  @id @default(cuid())
   productDescription String
   packagingDescription String?
+  productCode String?
   quantity      Int
   unitPrice     Float
   totalPrice    Float
@@ -312,11 +348,15 @@ model Payment {
   paymentDate DateTime @default(now())
   paymentMethod PaymentMethod
   reference   String?
+  requestId String?
+  recordedBy String?
+  notes String?
   
   // Relations
   billId      String
   bill        Bill @relation(fields: [billId], references: [id])
   
+  @@unique([billId, requestId])
   @@map("payments")
 }
 
@@ -325,6 +365,7 @@ enum BillStatus {
   PARTIALLY_PAID
   PAID
   OVERDUE
+  CANCELLED
 }
 
 enum PaymentMethod {

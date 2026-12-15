@@ -3,12 +3,15 @@ import { AuthService } from "./auth.service"
 import { LoginLocalBody, RegisterLocalBody } from "./auth.dto"
 import { Request } from "express"
 import { AccessTokenGuard, RefreshTokenGuard } from "./auth.guard"
+import { ActiveUserGuard, RequireRoles } from "./active-user.guard"
 
 @Controller("auth")
 export class AuthController {
   constructor(private authService: AuthService) {}
 
   @Post("/local/register")
+  @UseGuards(AccessTokenGuard, ActiveUserGuard)
+  @RequireRoles("ADMIN")
   @HttpCode(201)
   async registerLocal(@Body() body: RegisterLocalBody) {
     return await this.authService.registerLocal(body)

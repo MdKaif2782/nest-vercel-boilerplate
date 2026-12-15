@@ -132,6 +132,7 @@ export class ReportService {
 
   async getCompanyReceivables(): Promise<CompanyReceivableDto[]> {
     const bills = await this.prisma.bill.findMany({
+      where: { status: { not: 'CANCELLED' } },
       include: {
         buyerPO: {
           include: {
@@ -173,6 +174,7 @@ export class ReportService {
   async getReceivableAging(): Promise<ReceivableAgingDto> {
     const bills = await this.prisma.bill.findMany({
       where: {
+        status: { not: 'CANCELLED' },
         dueAmount: {
           gt: 0,
         },
@@ -221,6 +223,7 @@ export class ReportService {
 
   async getBillingSummary(): Promise<BillingSummaryDto> {
     const bills = await this.prisma.bill.findMany({
+      where: { status: { not: 'CANCELLED' } },
       include: {
         payments: true,
       },
@@ -264,6 +267,7 @@ export class ReportService {
                 inventory: {
                   include: {
                     billItems: {
+                      where: { bill: { status: { not: 'CANCELLED' } } },
                       include: {
                         bill: {
                           include: {
@@ -360,6 +364,7 @@ export class ReportService {
             inventory: {
               include: {
                 billItems: {
+                  where: { bill: { status: { not: 'CANCELLED' } } },
                   include: {
                     bill: {
                       include: {
@@ -526,7 +531,7 @@ export class ReportService {
     }
 
     const bills = await this.prisma.bill.findMany({
-      where,
+      where: { ...where, status: { not: 'CANCELLED' } },
       include: {
         items: {
           include: {

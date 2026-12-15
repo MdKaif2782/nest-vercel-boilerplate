@@ -298,6 +298,7 @@ async getDueSummary(investorId: string) {
               inventory: {
                 include: {
                   billItems: {
+                    where: { bill: { status: { not: 'CANCELLED' } } },
                     include: {
                       bill: {
                         include: { 

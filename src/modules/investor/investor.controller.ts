@@ -11,6 +11,7 @@ import {
   HttpStatus,
   ParseIntPipe,
   DefaultValuePipe,
+  UseGuards,
 } from '@nestjs/common';
 import { InvestorService } from './investor.service';
 import {
@@ -19,6 +20,9 @@ import {
   InvestorQueryDto,
 } from './dto';
 import { PaymentMethod } from '@prisma/client';
+
+import { ActiveUserGuard } from '../auth/active-user.guard';
+import { AccessTokenGuard } from '../auth/auth.guard';
 
 @Controller('investors')
 export class InvestorController {
@@ -59,6 +63,7 @@ export class InvestorController {
     return this.investorService.getInvestorById(id);
   }
 
+  @UseGuards(AccessTokenGuard, ActiveUserGuard)
   @Get(':id/due-summary')
 async getDueSummary(@Param('id') id: string) {
   return this.investorService.getDueSummary(id);

@@ -1,4 +1,4 @@
-import { Controller, Get, Query, UseInterceptors } from '@nestjs/common';
+import { Controller, Get, Query, UseInterceptors, UseGuards } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse, ApiQuery } from '@nestjs/swagger';
 import { StatisticsService } from './statistics.service';
 import {
@@ -7,8 +7,12 @@ import {
   ChartDataDto,
 } from './dto';
 
+import { ActiveUserGuard } from '../auth/active-user.guard';
+import { AccessTokenGuard } from '../auth/auth.guard';
+
 @ApiTags('Statistics')
 @Controller('statistics')
+@UseGuards(AccessTokenGuard, ActiveUserGuard)
 export class StatisticsController {
   constructor(private readonly statisticsService: StatisticsService) {}
 
