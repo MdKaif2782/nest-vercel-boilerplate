@@ -1,90 +1,79 @@
-import {
-  Controller,
-  Get,
-  Post,
-  Put,
-  Body,
-  Param,
-  Res,
-  HttpStatus
-} from '@nestjs/common';
-import { ChallanService } from './challan.service';
-import {
-  CreateChallanDto,
-  UpdateChallanStatusDto,
-  DispatchBPODto
-} from './dto';
-import { Response } from 'express';
+import { Body, Controller, Get, Param, Post, Put, Query, StreamableFile, UseGuards, UsePipes, ValidationPipe } from "@nestjs/common"
+import { ApiBearerAuth, ApiTags } from "@nestjs/swagger"
+import { ActiveUserGuard, RequireRoles } from "../auth/active-user.guard"
+import { GetCurrentUser } from "../auth/auth.decorator"
+import { AccessTokenGuard } from "../auth/auth.guard"
+import { ChallanService } from "./challan.service"
+import { CreateChallanDto, DispatchBPODto, GetChallansQueryDto, UpdateChallanDto, UpdateChallanStatusDto } from "./dto"
 
-@Controller('challans')
+@ApiTags("Challans")
+@ApiBearerAuth()
+@Controller("challans")
+@UseGuards(AccessTokenGuard, ActiveUserGuard)
+@UsePipes(new ValidationPipe({ transform: true, whitelist: true }))
 export class ChallanController {
-  constructor(private readonly challanService: ChallanService) { }
+  constructor(private readonly challanService: ChallanService) {}
 
-  // ---------- STATIC ROUTES ----------
-  @Get('pending-bpos')
-  async getPendingBPOs() {
-    return this.challanService.getPendingBPOs();
+  @Get("pending-bpos")
+  getPendingBPOs() {
+    return this.challanService.getPendingBPOs()
   }
 
-  @Get('dispatch-summary')
-  async getDispatchSummary() {
-    return this.challanService.getDispatchSummary();
+  @Get("dispatch-summary")
+  getDispatchSummary() {
+    return this.challanService.getDispatchSummary()
   }
 
-  @Post('dispatch-bpo')
-  async markAsDispatched(@Body() dto: DispatchBPODto) {
-    return this.challanService.markAsDispatched(dto);
+  @Post("dispatch-bpo")
+  @RequireRoles("ADMIN", "MANAGER")
+  markAsDispatched(@Body() dto: DispatchBPODto, @GetCurrentUser("id") userId: string) {
+    return this.challanService.markAsDispatched(dto, userId)
   }
 
-  @Get('bpo/:bpoId/challans')
-  async getChallansByBPO(@Param('bpoId') bpoId: string) {
-    return this.challanService.getChallansByBPOId(bpoId);
+  @Get("bpo/:bpoId/details")
+  getBuyerOrderDetails(@Param("bpoId") bpoId: string) {
+    return this.challanService.getBuyerOrderDetails(bpoId)
   }
 
-  // ---------- GENERIC ROUTES ----------
+  @Get("bpo/:bpoId/challans")
+  getChallansByBPO(@Param("bpoId") bpoId: string) {
+    return this.challanService.getChallansByBPOId(bpoId)
+  }
+
   @Get()
-  async getAllChallans() {
-    return this.challanService.getAllChallans();
+  getAllChallans(@Query() dto: GetChallansQueryDto) {
+    return this.challanService.getAllChallans(dto)
   }
 
   @Post()
-  async createChallan(@Body() dto: CreateChallanDto) {
-    return this.challanService.createChallan(dto);
+  @RequireRoles("ADMIN", "MANAGER")
+  createChallan(@Body() dto: CreateChallanDto, @GetCurrentUser("id") userId: string) {
+    return this.challanService.createChallan(dto, userId)
   }
 
-  // ---------- DYNAMIC ROUTES (LAST) ----------
-  @Get(':id')
-  async getChallanById(@Param('id') id: string) {
-    return this.challanService.getChallanById(id);
+  @Get(":id")
+  getChallanById(@Param("id") id: string) {
+    return this.challanService.getChallanById(id)
   }
 
-  @Get(':id/pdf')
-  async getPdf(@Param('id') id: string, @Res() res: Response) {
-    try {
-      const pdfBuffer = await this.challanService.generatePdf(id);
-
-      // Set headers for PDF download
-      res.set({
-        'Content-Type': 'application/pdf',
-        'Content-Disposition': `attachment; filename="challan-${id}.pdf"`,
-        'Content-Length': pdfBuffer.length,
-      });
-
-      // Send PDF
-      res.status(HttpStatus.OK).send(pdfBuffer);
-    } catch (error) {
-      res.status(HttpStatus.INTERNAL_SERVER_ERROR).json({
-        message: 'Failed to generate PDF',
-        error: error.message,
-      });
-    }
+  @Get(":id/pdf")
+  async getPdf(@Param("id") id: string) {
+    const pdf = await this.challanService.generatePdf(id)
+    return new StreamableFile(pdf, {
+      type: "application/pdf",
+      disposition: 'attachment; filename="challan.pdf"'
+    })
   }
 
-  @Put(':id/status')
-  async updateChallanStatus(
-    @Param('id') id: string,
-    @Body() dto: UpdateChallanStatusDto,
-  ) {
-    return this.challanService.updateChallanStatus(id, dto);
+  @Put(":id")
+  @RequireRoles("ADMIN", "MANAGER")
+  updateDraft(@Param("id") id: string, @Body() dto: UpdateChallanDto, @GetCurrentUser("id") userId: string) {
+    return this.challanService.updateDraft(id, dto, userId)
+  }
+
+  @Put(":id/status")
+  @RequireRoles("ADMIN", "MANAGER")
+  updateChallanStatus(@Param("id") id: string, @Body() dto: UpdateChallanStatusDto, @GetCurrentUser("id") userId: string) {
+    return this.challanService.updateChallanStatus(id, dto, userId)
   }
 }

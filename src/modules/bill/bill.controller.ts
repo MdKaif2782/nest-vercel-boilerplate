@@ -1,98 +1,75 @@
-// src/bill/bill.controller.ts
-import {
-  Controller,
-  Get,
-  Post,
-  Param,
-  Body,
-  Query,
-  ParseIntPipe,
-  DefaultValuePipe,
-  ValidationPipe,
-  HttpCode,
-  HttpStatus,
-  UseGuards,
-  Req,
-  Res,
-} from '@nestjs/common';
-import { BillService } from './bill.service';
-import { BillSearchDto, AddPaymentDto, CreateBillDto } from './dto';
-import { Request, Response } from 'express';
-import { AccessTokenGuard } from '../auth/auth.guard';
+import { Body, Controller, DefaultValuePipe, Get, HttpCode, HttpStatus, Param, ParseIntPipe, Post, Query, StreamableFile, UseGuards, UsePipes, ValidationPipe } from "@nestjs/common"
+import { ApiBearerAuth, ApiTags } from "@nestjs/swagger"
+import { ActiveUserGuard, RequireRoles } from "../auth/active-user.guard"
+import { GetCurrentUser } from "../auth/auth.decorator"
+import { AccessTokenGuard } from "../auth/auth.guard"
+import { BillService } from "./bill.service"
+import { AddPaymentDto, BillSearchDto, CancelBillDto, CreateBillDto } from "./dto"
 
-@Controller('bills')
+@ApiTags("Bills")
+@ApiBearerAuth()
+@Controller("bills")
+@UseGuards(AccessTokenGuard, ActiveUserGuard)
+@UsePipes(new ValidationPipe({ transform: true, whitelist: true }))
 export class BillController {
-  constructor(private readonly billService: BillService) { }
+  constructor(private readonly billService: BillService) {}
 
   @Post()
-  @UseGuards(AccessTokenGuard)
-  async create(
-    @Req() req: Request,
-    @Body(ValidationPipe) createBillDto: CreateBillDto) {
-    const request = req as any as { user: { id: string } };
-    return await this.billService.create(createBillDto, request.user.id);
+  @RequireRoles("ADMIN", "MANAGER")
+  create(@GetCurrentUser("id") userId: string, @Body() dto: CreateBillDto) {
+    return this.billService.create(dto, userId)
   }
 
   @Get()
-  async findAll(@Query(ValidationPipe) searchDto: BillSearchDto) {
-    return await this.billService.findAll(searchDto);
+  findAll(@Query() dto: BillSearchDto) {
+    return this.billService.findAll(dto)
   }
 
-  @Get('stats')
+  @Get("stats")
   getStats() {
-    return this.billService.getStats();
+    return this.billService.getStats()
   }
 
-  @Get('recent')
-  getRecentBills(
-    @Query('limit', new DefaultValuePipe(10), ParseIntPipe) limit: number,
-  ) {
-    return this.billService.getRecentBills(limit);
+  @Get("recent")
+  getRecentBills(@Query("limit", new DefaultValuePipe(10), ParseIntPipe) limit: number) {
+    return this.billService.getRecentBills(limit)
   }
 
-  @Get('available-pos')
+  @Get("available-pos")
   getAvailableBuyerPOs() {
-    return this.billService.getAvailableBuyerPOs();
+    return this.billService.getAvailableBuyerPOs()
   }
 
-  @Get('by-buyer-po/:buyerPOId')
-  getBillsByBuyerPO(@Param('buyerPOId') buyerPOId: string) {
-    return this.billService.getBillsByBuyerPO(buyerPOId);
+  @Get("by-buyer-po/:buyerPOId")
+  getBillsByBuyerPO(@Param("buyerPOId") buyerPOId: string) {
+    return this.billService.getBillsByBuyerPO(buyerPOId)
   }
 
-  @Get(':id')
-  findOne(@Param('id') id: string) {
-    return this.billService.findOne(id);
+  @Get(":id")
+  findOne(@Param("id") id: string) {
+    return this.billService.findOne(id)
   }
 
-  @Get(':id/pdf')
-  async getPdf(@Param('id') id: string, @Res() res: Response) {
-    try {
-      const pdfBuffer = await this.billService.generatePdf(id);
-
-      // Set headers for PDF download
-      res.set({
-        'Content-Type': 'application/pdf',
-        'Content-Disposition': `attachment; filename="bill-${id}.pdf"`,
-        'Content-Length': pdfBuffer.length,
-      });
-
-      // Send PDF
-      res.status(HttpStatus.OK).send(pdfBuffer);
-    } catch (error) {
-      res.status(HttpStatus.INTERNAL_SERVER_ERROR).json({
-        message: 'Failed to generate PDF',
-        error: error.message,
-      });
-    }
+  @Get(":id/pdf")
+  async getPdf(@Param("id") id: string) {
+    const pdf = await this.billService.generatePdf(id)
+    return new StreamableFile(pdf, {
+      type: "application/pdf",
+      disposition: 'attachment; filename="bill.pdf"'
+    })
   }
 
-  @Post(':id/payments')
+  @Post(":id/payments")
   @HttpCode(HttpStatus.OK)
-  addPayment(
-    @Param('id') id: string,
-    @Body(ValidationPipe) addPaymentDto: AddPaymentDto,
-  ) {
-    return this.billService.addPayment(id, addPaymentDto);
+  @RequireRoles("ADMIN", "MANAGER")
+  addPayment(@Param("id") id: string, @GetCurrentUser("id") userId: string, @Body() dto: AddPaymentDto) {
+    return this.billService.addPayment(id, dto, userId)
+  }
+
+  @Post(":id/cancel")
+  @HttpCode(HttpStatus.OK)
+  @RequireRoles("ADMIN", "MANAGER")
+  cancel(@Param("id") id: string, @GetCurrentUser("id") userId: string, @Body() dto: CancelBillDto) {
+    return this.billService.cancel(id, dto, userId)
   }
 }

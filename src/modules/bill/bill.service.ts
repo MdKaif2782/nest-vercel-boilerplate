@@ -1,464 +1,316 @@
-// src/bill/bill.service.ts
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
-import { DatabaseService } from '../database/database.service';
-import { AddPaymentDto, BillSearchDto, CreateBillDto } from './dto';
-import { PdfService } from '../pdf/pdf.service';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common"
+import { BillStatus, Prisma } from "@prisma/client"
+import { DatabaseService } from "../database/database.service"
+import { currencyAmount, documentRequestHash } from "../database/document-utils"
+import { PdfService } from "../pdf/pdf.service"
+import { AddPaymentDto, BillSearchDto, CancelBillDto, CreateBillDto } from "./dto"
+
+const activeBills = { status: { not: BillStatus.CANCELLED } }
+const recentPayments = { orderBy: { paymentDate: "desc" as const } }
+const billDetails = {
+  items: {
+    include: {
+      inventory: {
+        select: { id: true, productCode: true, productName: true, description: true }
+      }
+    }
+  },
+  buyerPO: {
+    include: {
+      quotation: { include: { items: { include: { inventory: true } } } }
+    }
+  },
+  user: { select: { id: true, name: true, email: true } },
+  payments: recentPayments
+} satisfies Prisma.BillInclude
 
 @Injectable()
 export class BillService {
-  constructor(private prisma: DatabaseService, private readonly pdfService: PdfService) {}
+  constructor(
+    private readonly prisma: DatabaseService,
+    private readonly pdfService: PdfService
+  ) {}
 
-async create(createBillDto: CreateBillDto, createdBy: string) {
-  const { buyerPOId, ...billData } = createBillDto;
+  async create(dto: CreateBillDto, createdBy: string) {
+    const { buyerPOId, billDate, vatRegNo, code, vendorNo, notes, requestId } = dto
+    const requestHash =
+      requestId &&
+      documentRequestHash({
+        billDate,
+        vatRegNo,
+        code,
+        vendorNo,
+        notes
+      })
 
-  // Get buyer PO and check if it exists
-  const buyerPO = await this.prisma.buyerPurchaseOrder.findUnique({
-    where: { id: buyerPOId },
-    include: {
-      quotation: {
-        include: {
-          items: {
-            include: {
-              inventory: true
-            }
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "buyer_purchase_orders" WHERE id = ${buyerPOId} FOR UPDATE`
+      if (requestId) {
+        const existing = await tx.bill.findUnique({
+          where: { buyerPOId_requestId: { buyerPOId, requestId } },
+          include: billDetails
+        })
+        if (existing) {
+          if (existing.requestHash !== requestHash) {
+            throw new ConflictException("Request ID already used for a different bill")
           }
+          return existing
         }
       }
-    }
-  });
 
-  if (!buyerPO) {
-    throw new NotFoundException(`Buyer Purchase Order with ID ${buyerPOId} not found`);
-  }
-
-  // Check if there's any remaining amount to bill
-  const existingBills = await this.prisma.bill.findMany({
-    where: { buyerPOId }
-  });
-
-  const totalBilled = existingBills.reduce((sum, bill) => sum + bill.totalAmount, 0);
-  const quotationTotal = buyerPO.quotation.totalAmount;
-  const remainingAmount = quotationTotal - totalBilled;
-
-  if (remainingAmount <= 0) {
-    throw new BadRequestException('This purchase order has been fully billed');
-  }
-
-  // Generate bill number
-  const billCount = await this.prisma.bill.count();
-  const billNumber = `BL-${String(billCount + 1).padStart(4, '0')}`;
-
-  // Use quotation items for the bill
-  const billItems = buyerPO.quotation.items.map(item => ({
-    productDescription: item.inventory.productName,
-    packagingDescription: item.inventory.description,
-    quantity: item.quantity,
-    unitPrice: item.unitPrice,
-    totalPrice: item.totalPrice,
-    inventoryId: item.inventoryId
-  }));
-
-  const totalAmount = buyerPO.quotation.totalAmount;
-  const taxAmount = buyerPO.quotation.taxAmount || 0;
-  const dueAmount = totalAmount;
-
-  // Create the bill
-  const bill = await this.prisma.bill.create({
-    data: {
-      billNumber,
-      billDate: new Date(),
-      vatRegNo: billData.vatRegNo,
-      code: billData.code,
-      vendorNo: billData.vendorNo,
-      totalAmount,
-      taxAmount,
-      dueAmount,
-      status: 'PENDING',
-      buyerPOId,
-      createdBy,
-      items: {
-        create: billItems
-      }
-    },
-    include: {
-      items: {
+      const po = await tx.buyerPurchaseOrder.findUnique({
+        where: { id: buyerPOId },
         include: {
-          inventory: {
-            select: {
-              productCode: true,
-              productName: true,
-            }
-          }
+          quotation: { include: { items: { include: { inventory: true } } } }
         }
-      },
-      buyerPO: {
-        include: {
-          quotation: {
-            select: {
-              quotationNumber: true,
-              companyName: true,
-            }
-          }
-        }
-      },
-      user: {
-        select: {
-          name: true,
-          email: true,
-        }
+      })
+      if (!po) throw new NotFoundException("Buyer purchase order not found")
+      const { quotation } = po
+      if (quotation.status !== "ACCEPTED") {
+        throw new BadRequestException("Only accepted purchase orders can be billed")
       }
-    }
-  });
 
-  return bill;
-}
+      const existing = await tx.bill.findFirst({
+        where: { buyerPOId, ...activeBills },
+        select: { id: true }
+      })
+      if (existing) throw new ConflictException("This purchase order already has an active bill")
 
-  async generatePdf(quotationId: string): Promise<Buffer> {
-    // Check if quotation exists
-    const quotation = await this.prisma.bill.findUnique({
-      where: { id: quotationId },
-    });
+      const billItems = quotation.items.map((item) => ({
+        productDescription: item.inventory.productName,
+        packagingDescription: item.inventory.description,
+        productCode: item.inventory.productCode,
+        quantity: item.quantity,
+        unitPrice: item.unitPrice,
+        totalPrice: currencyAmount(item.totalPrice).toNumber(),
+        inventoryId: item.inventoryId
+      }))
+      const totalAmount = currencyAmount(quotation.totalAmount).toNumber()
+      if (totalAmount <= 0 || billItems.length === 0) {
+        throw new BadRequestException("The accepted purchase order has no positive billable amount")
+      }
 
-    if (!quotation) {
-      throw new NotFoundException(`Bill with ID ${quotationId} not found`);
-    }
-
-    // Generate PDF
-    const pdfBuffer = await this.pdfService.generateBillPdf(quotationId);
-    
-    return pdfBuffer;
-  }
-
-
-  async findAll(searchDto: BillSearchDto) {
-    const {
-      page = 1,
-      limit = 10,
-      search,
-      status,
-      sortBy = 'billDate',
-      sortOrder = 'desc'
-    } = searchDto;
-
-    const skip = (page - 1) * limit;
-    const take = Number(limit);
-
-    // Build where condition
-    const where: any = {};
-
-    if (search) {
-      where.OR = [
-        { billNumber: { contains: search, mode: 'insensitive' } },
-        { 
-          buyerPO: { 
-            quotation: {
-              companyName: { contains: search, mode: 'insensitive' }
-            }
-          } 
+      const [{ number }] = await tx.$queryRaw<{ number: bigint }[]>`SELECT nextval('bill_document_number_seq') AS number`
+      return tx.bill.create({
+        data: {
+          billNumber: `BL-${String(number).padStart(4, "0")}`,
+          billDate: billDate ? new Date(billDate) : undefined,
+          vatRegNo,
+          code,
+          vendorNo,
+          notes,
+          totalAmount,
+          taxAmount: currencyAmount(quotation.taxAmount).toNumber(),
+          dueAmount: totalAmount,
+          buyerPOId,
+          createdBy,
+          issuanceKey: buyerPOId,
+          requestId,
+          requestHash,
+          companyName: quotation.companyName,
+          companyAddress: quotation.companyAddress,
+          companyContact: quotation.companyContact,
+          contactPersonName: quotation.contactPersonName,
+          paymentTerms: quotation.paymentTerms,
+          poNumber: po.poNumber,
+          poDate: po.poDate,
+          items: { create: billItems }
         },
-        { vatRegNo: { contains: search, mode: 'insensitive' } },
-      ];
+        include: billDetails
+      })
+    })
+  }
+
+  async generatePdf(id: string): Promise<Buffer> {
+    return this.pdfService.generateBillPdf(id)
+  }
+
+  async findAll(dto: BillSearchDto) {
+    const { page = 1, limit = 10, search, status, sortBy = "billDate", sortOrder = "desc" } = dto
+    const contains = { contains: search, mode: "insensitive" as const }
+    const where: Prisma.BillWhereInput = {
+      status,
+      OR: search ? [{ billNumber: contains }, { companyName: contains }, { vatRegNo: contains }, { buyerPO: { poNumber: contains } }, { buyerPO: { quotation: { companyName: contains } } }] : undefined
     }
 
-    if (status) {
-      where.status = status;
-    }
-
-    // Execute queries in parallel
-    const [bills, total] = await Promise.all([
-      this.prisma.bill.findMany({
-        where,
-        skip,
-        take,
-        orderBy: { [sortBy]: sortOrder },
-        include: {
-          buyerPO: {
-            include: {
-              quotation: {
-                select: {
-                  quotationNumber: true,
-                  companyName: true,
-                  companyContact: true,
+    const [data, total] = await this.prisma.$transaction(
+      [
+        this.prisma.bill.findMany({
+          where,
+          skip: (page - 1) * limit,
+          take: limit,
+          orderBy: [{ [sortBy]: sortOrder }, { id: sortOrder }],
+          include: {
+            buyerPO: {
+              include: {
+                quotation: {
+                  select: { quotationNumber: true, companyName: true, companyContact: true }
                 }
               }
-            }
-          },
-          user: {
-            select: {
-              name: true,
-              email: true,
-            }
-          },
-          payments: {
-            orderBy: {
-              paymentDate: 'desc'
-            }
-          },
-          _count: {
-            select: {
-              payments: true
-            }
+            },
+            user: { select: { name: true, email: true } },
+            payments: recentPayments,
+            _count: { select: { payments: true } }
           }
-        },
-      }),
-      this.prisma.bill.count({ where }),
-    ]);
+        }),
+        this.prisma.bill.count({ where })
+      ],
+      { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead }
+    )
 
-    return {
-      data: bills,
-      meta: {
-        page,
-        limit,
-        total,
-        totalPages: Math.ceil(total / limit),
-      },
-    };
+    return { data, meta: { page, limit, total, totalPages: Math.ceil(total / limit) } }
   }
 
   async findOne(id: string) {
-    const bill = await this.prisma.bill.findUnique({
-      where: { id },
-      include: {
-        items: {
-          include: {
-            inventory: {
-              select: {
-                id: true,
-                productCode: true,
-                productName: true,
-                description: true,
-              }
-            }
-          }
-        },
-        buyerPO: {
-          include: {
-            quotation: {
-              include: {
-                items: {
-                  include: {
-                    inventory: true
-                  }
-                }
-              }
-            }
-          }
-        },
-        user: {
-          select: {
-            id: true,
-            name: true,
-            email: true,
-          }
-        },
-        payments: {
-          orderBy: {
-            paymentDate: 'desc'
-          }
-        }
-      },
-    });
+    const bill = await this.prisma.bill.findUnique({ where: { id }, include: billDetails })
+    if (!bill) throw new NotFoundException("Bill not found")
+    return bill
+  }
 
-    if (!bill) {
-      throw new NotFoundException(`Bill with ID ${id} not found`);
+  async addPayment(id: string, dto: AddPaymentDto, userId: string) {
+    const { amount, paymentMethod, reference, notes, requestId } = dto
+    if (!Number.isFinite(amount) || amount <= 0 || !currencyAmount(amount).eq(amount)) {
+      throw new BadRequestException("Enter a positive payment with at most two decimal places")
     }
 
-    return bill;
-  }
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "bills" WHERE id = ${id} FOR UPDATE`
+      const bill = await tx.bill.findUnique({ where: { id }, include: { payments: recentPayments } })
+      if (!bill) throw new NotFoundException("Bill not found")
 
-async addPayment(id: string, addPaymentDto: AddPaymentDto) {
-  // Check if bill exists
-  const bill = await this.prisma.bill.findUnique({
-    where: { id }
-  });
-
-  if (!bill) {
-    throw new NotFoundException(`Bill with ID ${id} not found`);
-  }
-
-  if (bill.dueAmount <= 0) {
-    throw new BadRequestException('This bill has already been fully paid');
-  }
-
-  if (addPaymentDto.amount > bill.dueAmount) {
-    throw new BadRequestException(`Payment amount cannot exceed due amount of ${bill.dueAmount}`);
-  }
-
-  // Create payment
-  const payment = await this.prisma.payment.create({
-    data: {
-      ...addPaymentDto,
-      billId: id
-    }
-  });
-
-  // Calculate new due amount
-  const allPayments = await this.prisma.payment.findMany({
-    where: { billId: id }
-  });
-
-  const totalPaid = allPayments.reduce((sum, payment) => sum + payment.amount, 0);
-  const dueAmount = bill.totalAmount - totalPaid;
-
-  // Update bill status
-  let status: any = 'PENDING';
-  if (dueAmount <= 0) {
-    status = 'PAID';
-  } else if (totalPaid > 0) {
-    status = 'PARTIALLY_PAID';
-  }
-
-  const updatedBill = await this.prisma.bill.update({
-    where: { id },
-    data: {
-      dueAmount,
-      status
-    },
-    include: {
-      payments: {
-        orderBy: {
-          paymentDate: 'desc'
+      const previous = requestId && bill.payments.find((payment) => payment.requestId === requestId)
+      if (previous) {
+        if (previous.amount !== amount || previous.paymentMethod !== paymentMethod || previous.reference !== (reference ?? null) || previous.notes !== (notes ?? null)) {
+          throw new ConflictException("Request ID already used for a different payment")
         }
+        return bill
       }
-    }
-  });
+      if (bill.status === "CANCELLED") {
+        throw new BadRequestException("A cancelled bill cannot receive payments")
+      }
 
-  return updatedBill;
-}
+      const previousPaid = bill.payments.reduce((sum, payment) => sum.plus(payment.amount), new Prisma.Decimal(0))
+      const due = currencyAmount(new Prisma.Decimal(bill.totalAmount).minus(previousPaid))
+      if (due.lte(0) || due.lt(amount)) {
+        throw new BadRequestException(`Payment amount cannot exceed the outstanding amount of ${due.toFixed(2)}`)
+      }
+      const balance = due.minus(amount)
+
+      await tx.payment.create({
+        data: { amount, paymentMethod, reference, notes, requestId, billId: id, recordedBy: userId }
+      })
+      return tx.bill.update({
+        where: { id },
+        data: { dueAmount: balance.toNumber(), status: balance.eq(0) ? "PAID" : "PARTIALLY_PAID" },
+        include: { payments: recentPayments }
+      })
+    })
+  }
+
+  async cancel(id: string, dto: CancelBillDto, userId: string) {
+    const reason = dto.reason.trim()
+    if (!reason) throw new BadRequestException("A cancellation reason is required")
+
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "bills" WHERE id = ${id} FOR UPDATE`
+      const bill = await tx.bill.findUnique({ where: { id }, include: billDetails })
+      if (!bill) throw new NotFoundException("Bill not found")
+      if (bill.status === "CANCELLED") return bill
+      if (bill.payments.length || bill.status === "PAID" || bill.status === "PARTIALLY_PAID") {
+        throw new BadRequestException("A bill with payments cannot be cancelled")
+      }
+
+      return tx.bill.update({
+        where: { id },
+        data: {
+          status: "CANCELLED",
+          dueAmount: 0,
+          issuanceKey: null,
+          cancelledAt: new Date(),
+          cancelledBy: userId,
+          cancellationReason: reason
+        },
+        include: billDetails
+      })
+    })
+  }
 
   async getStats() {
-    const [
-      totalBills,
-      totalAmount,
-      totalDue,
-      pendingBills,
-      paidBills,
-      partiallyPaidBills,
-      overdueBills
-    ] = await Promise.all([
-      this.prisma.bill.count(),
-      this.prisma.bill.aggregate({
-        _sum: { totalAmount: true }
-      }),
-      this.prisma.bill.aggregate({
-        _sum: { dueAmount: true }
-      }),
-      this.prisma.bill.count({ where: { status: 'PENDING' } }),
-      this.prisma.bill.count({ where: { status: 'PAID' } }),
-      this.prisma.bill.count({ where: { status: 'PARTIALLY_PAID' } }),
-      this.prisma.bill.count({ where: { status: 'OVERDUE' } })
-    ]);
+    const groups = await this.prisma.$queryRaw<
+      {
+        status: BillStatus
+        count: bigint
+        total: Prisma.Decimal
+        due: Prisma.Decimal
+      }[]
+    >`
+      SELECT status::text, COUNT(*) AS count,
+        SUM(ROUND("totalAmount"::numeric, 2)) AS total,
+        SUM(ROUND("dueAmount"::numeric, 2)) AS due
+      FROM "bills"
+      WHERE status != 'CANCELLED'
+      GROUP BY status
+    `
+    const total = groups.reduce((sum, group) => sum.plus(group.total), new Prisma.Decimal(0))
+    const due = groups.reduce((sum, group) => sum.plus(group.due), new Prisma.Decimal(0))
+    const count = (status: BillStatus) => Number(groups.find((group) => group.status === status)?.count ?? 0n)
 
     return {
-      totalBills,
-      totalAmount: totalAmount._sum.totalAmount || 0,
-      totalDue: totalDue._sum.dueAmount || 0,
-      pendingBills,
-      paidBills,
-      partiallyPaidBills,
-      overdueBills,
-      collectionRate: totalAmount._sum.totalAmount ? 
-        ((totalAmount._sum.totalAmount - (totalDue._sum.dueAmount || 0)) / totalAmount._sum.totalAmount) * 100 : 0
-    };
+      totalBills: groups.reduce((sum, group) => sum + Number(group.count), 0),
+      totalAmount: total.toNumber(),
+      totalDue: due.toNumber(),
+      pendingBills: count("PENDING"),
+      paidBills: count("PAID"),
+      partiallyPaidBills: count("PARTIALLY_PAID"),
+      overdueBills: count("OVERDUE"),
+      collectionRate: total.eq(0) ? 0 : total.minus(due).div(total).mul(100).toNumber()
+    }
   }
 
-  async getBillsByBuyerPO(buyerPOId: string) {
+  getBillsByBuyerPO(buyerPOId: string) {
     return this.prisma.bill.findMany({
       where: { buyerPOId },
-      include: {
-        items: {
-          include: {
-            inventory: {
-              select: {
-                productCode: true,
-                productName: true,
-              }
-            }
-          }
-        },
-        payments: {
-          orderBy: {
-            paymentDate: 'desc'
-          }
-        },
-        user: {
-          select: {
-            name: true,
-            email: true,
-          }
-        }
-      },
-      orderBy: {
-        billDate: 'desc'
-      }
-    });
+      include: billDetails,
+      orderBy: [{ billDate: "desc" }, { id: "desc" }]
+    })
   }
 
-  async getRecentBills(limit: number = 10) {
+  getRecentBills(limit = 10) {
+    if (limit < 1 || limit > 100) throw new BadRequestException("Limit must be between 1 and 100")
     return this.prisma.bill.findMany({
       take: limit,
-      orderBy: {
-        billDate: 'desc'
-      },
+      orderBy: [{ billDate: "desc" }, { id: "desc" }],
       include: {
-        buyerPO: {
-          include: {
-            quotation: {
-              select: {
-                companyName: true,
-              }
-            }
-          }
-        },
-        payments: {
-          orderBy: {
-            paymentDate: 'desc'
-          },
-          take: 1
-        }
+        buyerPO: { include: { quotation: { select: { companyName: true } } } },
+        payments: { ...recentPayments, take: 1 }
       }
-    });
+    })
   }
 
   async getAvailableBuyerPOs() {
-    // Get all BuyerPOs that have remaining amount to be billed
-    const buyerPOs = await this.prisma.buyerPurchaseOrder.findMany({
+    const pos = await this.prisma.buyerPurchaseOrder.findMany({
       where: {
-        quotation: {
-          status: 'ACCEPTED'
-        }
+        quotation: { status: "ACCEPTED", totalAmount: { gt: 0 } },
+        bills: { none: activeBills }
       },
       include: {
         quotation: {
           select: {
             totalAmount: true,
+            taxAmount: true,
             companyName: true,
             companyContact: true,
-            items: {
-              include: {
-                inventory: true
-              }
-            }
+            items: { include: { inventory: true } }
           }
         },
-        bills: {
-          select: {
-            totalAmount: true
-          }
-        }
-      }
-    });
-
-    // Calculate remaining amount for each PO
-    return buyerPOs.map(po => {
-      const totalBilled = po.bills.reduce((sum, bill) => sum + bill.totalAmount, 0);
-      const remainingAmount = po.quotation.totalAmount - totalBilled;
-      
-      return {
-        ...po,
-        remainingAmount,
-        canCreateBill: remainingAmount > 0
-      };
-    }).filter(po => po.canCreateBill);
+        bills: { where: activeBills, select: { totalAmount: true } }
+      },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }]
+    })
+    return pos.map((po) => ({
+      ...po,
+      remainingAmount: currencyAmount(po.quotation.totalAmount).toNumber(),
+      canCreateBill: true
+    }))
   }
 }
