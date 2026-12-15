@@ -1,3 +1,6 @@
+/// <reference lib="es2022.intl" />
+
+import { join } from "node:path"
 import PDFDocument from "pdfkit"
 import { addLetterhead } from "./letterhead.util"
 
@@ -25,6 +28,12 @@ const textColor = "#1C2530"
 const cellPadding = 6
 const fontSize = 9
 const lineHeight = 12
+const bengali = /\p{Script=Bengali}/u
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" })
+
+function contentFont(text: string) {
+  return bengali.test(text) ? "NotoSansBengali" : "Helvetica"
+}
 
 export function renderCorporateDocument(document: CorporateDocument): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -34,6 +43,7 @@ export function renderCorporateDocument(document: CorporateDocument): Promise<Bu
       bufferPages: true,
       info: { Title: `${document.title} ${document.number}` }
     })
+    doc.registerFont("NotoSansBengali", join(process.cwd(), "assets/fonts/NotoSansBengali.ttf"))
     const chunks: Buffer[] = []
     doc.on("data", (chunk) => chunks.push(chunk))
     doc.on("error", reject)
@@ -56,12 +66,13 @@ export function renderCorporateDocument(document: CorporateDocument): Promise<Bu
     const drawFields = (fields: Field[]) => {
       for (const [label, value] of fields) {
         if (!value) continue
-        doc.font("Helvetica").fontSize(10).fillColor(textColor)
         const text = `${label}: ${value}`
+        const font = contentFont(text)
+        doc.font(font).fontSize(10).fillColor(textColor)
         const height = doc.heightOfString(text, { width }) + 3
         if (doc.y + height > bottom && height < bottom - margin - 35) {
           newPage()
-          doc.font("Helvetica").fontSize(10).fillColor(textColor)
+          doc.font(font).fontSize(10).fillColor(textColor)
         }
         doc.text(text, margin, doc.y, { width, paragraphGap: 3 })
       }
@@ -98,7 +109,8 @@ export function renderCorporateDocument(document: CorporateDocument): Promise<Bu
     drawHeader()
 
     for (const [index, row] of document.rows.entries()) {
-      doc.font("Helvetica").fontSize(fontSize)
+      const font = contentFont(row.join(" "))
+      doc.font(font).fontSize(fontSize)
       const cells = row.map((value, column) => wrapText(doc, value, columns[column].width - cellPadding * 2))
       const count = Math.max(...cells.map((lines) => lines.length))
       let start = 0
@@ -114,7 +126,7 @@ export function renderCorporateDocument(document: CorporateDocument): Promise<Bu
         const height = length * lineHeight + cellPadding * 2
         const y = doc.y
         doc.rect(margin, y, width, height).fill(index % 2 ? "#F2F5F9" : "#FFFFFF")
-        doc.font("Helvetica").fontSize(fontSize).fillColor(textColor)
+        doc.font(font).fontSize(fontSize).fillColor(textColor)
         drawCells(
           cells.map((lines) => lines.slice(start, start + length)),
           y
@@ -164,7 +176,7 @@ function wrapText(doc: PDFKit.PDFDocument, value: string, width: number) {
     }
     if (line) lines.push(line)
     line = ""
-    for (const character of word) {
+    for (const { segment: character } of graphemes.segment(word)) {
       if (line && doc.widthOfString(line + character) > width) {
         lines.push(line)
         line = ""

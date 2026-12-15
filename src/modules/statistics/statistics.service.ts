@@ -188,7 +188,7 @@ export class StatisticsService {
 
     // Current period data
     const billItems = await this.prisma.billItem.findMany({
-      where: { bill: where },
+      where: { bill: { ...where, status: { not: 'CANCELLED' } } },
       include: { inventory: true, bill: true },
     });
 
@@ -215,7 +215,7 @@ export class StatisticsService {
     }
 
     const prevBillItems = await this.prisma.billItem.findMany({
-      where: { bill: prevWhere },
+      where: { bill: { ...prevWhere, status: { not: 'CANCELLED' } } },
       include: { inventory: true },
     });
 
@@ -353,6 +353,7 @@ export class StatisticsService {
     const billItems = await this.prisma.billItem.findMany({
       where: {
         bill: {
+          status: { not: 'CANCELLED' },
           billDate: {
             gte: new Date(currentYear, 0, 1),
             lte: new Date(currentYear, 11, 31),
@@ -391,6 +392,7 @@ export class StatisticsService {
 
   private async getReceivablesSummary(): Promise<ReceivablesSummaryDto> {
     const bills = await this.prisma.bill.findMany({
+      where: { status: { not: 'CANCELLED' } },
       include: { payments: true },
     });
 
@@ -457,7 +459,9 @@ export class StatisticsService {
               include: {
                 inventory: {
                   include: {
-                    billItems: true,
+                    billItems: {
+                      where: { bill: { status: { not: 'CANCELLED' } } },
+                    },
                     retailItems: true,
                   },
                 },
@@ -708,6 +712,7 @@ export class StatisticsService {
 
     // Calculate current ratio from real data: current assets / current liabilities
     const totalReceivable = (await this.prisma.bill.aggregate({
+      where: { status: { not: 'CANCELLED' } },
       _sum: { dueAmount: true },
     }))._sum.dueAmount || 0;
 
@@ -763,6 +768,7 @@ export class StatisticsService {
 
     // Get recent bills (corporate sales)
     const recentBills = await this.prisma.bill.findMany({
+      where: { status: { not: 'CANCELLED' } },
       take: 3,
       orderBy: { billDate: 'desc' },
       include: {

@@ -7,23 +7,6 @@ export class RetailSaleService {
   constructor(private prisma: DatabaseService) {}
 
   async createRetailSale(createRetailSaleDto: CreateRetailSaleDto): Promise<RetailSaleResponseDto> {
-    // Validate inventory availability
-    for (const item of createRetailSaleDto.items) {
-      const inventory = await this.prisma.inventory.findUnique({
-        where: { id: item.inventoryId },
-      });
-
-      if (!inventory) {
-        throw new NotFoundException(`Inventory item ${item.inventoryId} not found`);
-      }
-
-      if (inventory.quantity < item.quantity) {
-        throw new BadRequestException(
-          `Insufficient stock for ${inventory.productName}. Available: ${inventory.quantity}, Requested: ${item.quantity}`
-        );
-      }
-    }
-
     // Calculate amounts
     const subtotal = createRetailSaleDto.items.reduce(
       (sum, item) => sum + (item.quantity * item.unitPrice),
@@ -38,6 +21,27 @@ export class RetailSaleService {
 
     // Create retail sale with items in a transaction
     const retailSale = await this.prisma.$transaction(async (tx) => {
+      const stockUpdates = [...createRetailSaleDto.items].sort((a, b) =>
+        a.inventoryId.localeCompare(b.inventoryId),
+      );
+      for (const item of stockUpdates) {
+        const { count } = await tx.inventory.updateMany({
+          where: { id: item.inventoryId, quantity: { gte: item.quantity } },
+          data: { quantity: { decrement: item.quantity } },
+        });
+        if (count) continue;
+
+        const inventory = await tx.inventory.findUnique({
+          where: { id: item.inventoryId },
+        });
+        if (!inventory) {
+          throw new NotFoundException(`Inventory item ${item.inventoryId} not found`);
+        }
+        throw new BadRequestException(
+          `Insufficient stock for ${inventory.productName}. Available: ${inventory.quantity}, Requested: ${item.quantity}`,
+        );
+      }
+
       // Create the sale
       const sale = await tx.retailSale.create({
         data: {
@@ -76,18 +80,6 @@ export class RetailSaleService {
           },
         },
       });
-
-      // Update inventory quantities
-      for (const item of createRetailSaleDto.items) {
-        await tx.inventory.update({
-          where: { id: item.inventoryId },
-          data: {
-            quantity: {
-              decrement: item.quantity,
-            },
-          },
-        });
-      }
 
       return sale;
     });

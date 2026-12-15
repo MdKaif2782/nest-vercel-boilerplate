@@ -9,7 +9,8 @@ import {
   Query, 
   UsePipes, 
   ValidationPipe,
-  ParseIntPipe 
+  ParseIntPipe,
+  UseGuards,
 } from '@nestjs/common';
 import { OrderService } from './order.service';
 import { 
@@ -21,7 +22,11 @@ import {
   OrderTimelineEventDto 
 } from './dto';
 
+import { ActiveUserGuard } from '../auth/active-user.guard';
+import { AccessTokenGuard } from '../auth/auth.guard';
+
 @Controller('orders')
+@UseGuards(AccessTokenGuard, ActiveUserGuard)
 @UsePipes(new ValidationPipe({ transform: true }))
 export class OrderController {
   constructor(private readonly orderService: OrderService) {}
